@@ -19,3 +19,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
 ] }
 winreg = "0.52"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"
