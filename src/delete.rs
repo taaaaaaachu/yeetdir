@@ -68,28 +68,74 @@ pub fn count_tree(root: &Path, progress: &Progress, stop: &AtomicBool) {
     }
 }
 
-/// 削除対象として指定されたパスを検査し、正規化した絶対パス(`\\?\` 形式)を返す。
-/// リンク・ファイル・保護対象のフォルダ(とその祖先)は拒否する。
-pub fn check_root(root: &Path) -> Result<PathBuf, String> {
-    let meta = fs::symlink_metadata(root).map_err(|e| match e.kind() {
+/// 検査を通った削除対象。`path` は正規化した絶対パス(`\\?\` 形式)。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub path: PathBuf,
+    pub is_dir: bool,
+}
+
+/// 削除させない場所。
+pub struct Protected {
+    exact: Vec<PathBuf>,
+    subtree: Vec<PathBuf>,
+    /// 各ユーザーのプロファイルが並ぶフォルダ(`C:\Users`)。
+    users: Option<PathBuf>,
+}
+
+/// 削除対象として指定されたパスを検査する。
+/// リンク・保護対象のフォルダ(とその祖先)・システムが使うファイルは拒否する。
+pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "そのパスはありません".to_string(),
         _ => format!("パスを確認できませんでした({e})"),
     })?;
     if meta.file_type().is_symlink() {
         return Err("リンク(ジャンクション/シンボリックリンク)は対象外です".into());
     }
-    if !meta.is_dir() {
-        return Err("フォルダを指定してください".into());
+    if !meta.is_dir() && !meta.is_file() {
+        return Err("ファイルかフォルダを指定してください".into());
     }
-    let canon = fs::canonicalize(root).map_err(|e| format!("パスを解決できませんでした({e})"))?;
-    let (exact, subtree) = protected_dirs();
-    if let Some(p) = protected_hit(&canon, &exact, &subtree) {
+    let canon = fs::canonicalize(path).map_err(|e| format!("パスを解決できませんでした({e})"))?;
+    if let Some(p) = protected_hit(&canon, &protected.exact, &protected.subtree) {
         return Err(format!(
             "保護対象のフォルダ({})を含むため削除できません",
             display(&p)
         ));
     }
-    Ok(canon)
+    if meta.is_file()
+        && is_hidden_or_system(&meta)
+        && in_root_or_profile(&canon, protected.users.as_deref())
+    {
+        return Err("システムやユーザー設定のファイルなので削除できません".into());
+    }
+    Ok(Target {
+        path: canon,
+        is_dir: meta.is_dir(),
+    })
+}
+
+fn is_hidden_or_system(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 0x2;
+        const SYSTEM: u32 = 0x4;
+        meta.file_attributes() & (HIDDEN | SYSTEM) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// ドライブ/共有のルートか、だれかのプロファイルの直下にあるか。
+fn in_root_or_profile(file: &Path, users: Option<&Path>) -> bool {
+    let Some(dir) = file.parent() else {
+        return true;
+    };
+    dir.parent().is_none() || (users.is_some() && dir.parent() == users)
 }
 
 /// 次のどれかに当たれば、当たった保護対象を返す。
@@ -108,10 +154,10 @@ pub fn protected_hit(target: &Path, exact: &[PathBuf], subtree: &[PathBuf]) -> O
         .cloned()
 }
 
-/// (祖先まで保護するもの, 子孫まで保護するもの)。環境変数から作る。
+/// 保護対象を環境変数から作る。
 // ponytail: Known Folder は既定の名前で決め打ち。D: などへリダイレクトしている環境では
 // SHGetKnownFolderPath で引くようにする。
-fn protected_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+pub fn protected_dirs() -> Protected {
     let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
     let mut exact: Vec<PathBuf> = [
         "USERPROFILE",
@@ -156,7 +202,13 @@ fn protected_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
             .filter_map(|p| fs::canonicalize(p).ok())
             .collect()
     };
-    (canon(exact), canon(subtree))
+    Protected {
+        exact: canon(exact),
+        subtree: canon(subtree),
+        users: env("USERPROFILE")
+            .and_then(|p| fs::canonicalize(p).ok())
+            .and_then(|p| p.parent().map(Path::to_path_buf)),
+    }
 }
 
 /// 表示用に `\\?\` / `\\?\UNC\` を外す。
@@ -210,6 +262,11 @@ pub fn remove_contents(dir: &Path, pb: Option<&Progress>, errors: &Errors) -> bo
 /// 読み取り専用属性で拒否されたら属性を外してやり直す。
 pub fn remove_dir(path: &Path) -> io::Result<()> {
     retry(|| clear_readonly_on_denied(path, || fs::remove_dir(path)))
+}
+
+/// 普通のファイルを消す。リトライと読み取り専用の扱いは `remove_dir` と同じ。
+pub fn remove_file(path: &Path) -> io::Result<()> {
+    retry(|| clear_readonly_on_denied(path, || fs::remove_file(path)))
 }
 
 fn remove_entry(path: &Path, ft: FileType, pb: Option<&Progress>, errors: &Errors) -> bool {
@@ -406,7 +463,7 @@ pub(crate) mod tests {
     #[test]
     fn removes_trailing_dot_name_via_canonical_root() {
         let t = TempDir::new("dot");
-        let root = check_root(&t.0).unwrap();
+        let root = check(&t.0).unwrap().path;
         fs::write(root.join("foo."), "x").unwrap();
         let (ok, errs) = run(&root);
         assert!(ok, "{errs:?}");
@@ -431,25 +488,83 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn check_root_rejects_junction() {
+    fn check_target_rejects_junction() {
         let t = TempDir::new("junc-root");
         let target = t.0.join("target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("keep.txt"), "x").unwrap();
         junction(&t.0.join("link"), &target);
-        assert!(check_root(&t.0.join("link"))
-            .unwrap_err()
-            .contains("リンク"));
+        assert!(check(&t.0.join("link")).unwrap_err().contains("リンク"));
         assert!(target.join("keep.txt").exists());
     }
 
     #[test]
-    fn check_root_rejects_missing_and_file() {
+    fn check_target_accepts_file_and_dir_but_not_missing() {
         let t = TempDir::new("check");
-        assert!(check_root(&t.0.join("nope")).is_err());
+        assert!(check(&t.0.join("nope")).is_err());
         fs::write(t.0.join("f"), "x").unwrap();
-        assert!(check_root(&t.0.join("f")).unwrap_err().contains("フォルダ"));
-        assert!(check_root(&t.0).is_ok());
+        assert!(!check(&t.0.join("f")).unwrap().is_dir);
+        assert!(check(&t.0).unwrap().is_dir);
+    }
+
+    fn check(p: &Path) -> Result<Target, String> {
+        check_target(p, &protected_dirs())
+    }
+
+    #[test]
+    fn in_root_or_profile_matches_direct_children_only() {
+        let hit = |p: &str| in_root_or_profile(Path::new(p), Some(Path::new(r"C:\Users")));
+        assert!(hit(r"C:\pagefile.sys"));
+        assert!(hit(r"C:\Users\me\NTUSER.DAT"));
+        assert!(hit(r"C:\Users\other\NTUSER.DAT"));
+        assert!(!hit(r"C:\Users\me\work\a.txt"));
+        assert!(!hit(r"C:\work\a.txt"));
+        assert!(!in_root_or_profile(Path::new(r"C:\a\b"), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hidden_file_is_rejected_only_directly_under_profile() {
+        let t = TempDir::new("hidden");
+        let f = t.0.join("me").join("h.dat");
+        fs::create_dir(f.parent().unwrap()).unwrap();
+        fs::write(&f, "x").unwrap();
+        let mut protected = protected_dirs();
+        protected.users = Some(fs::canonicalize(&t.0).unwrap());
+        assert!(check_target(&f, &protected).is_ok());
+        let st = std::process::Command::new("attrib")
+            .arg("+h")
+            .arg(&f)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(check_target(&f, &protected).is_err());
+        assert!(check(&f).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_user_registry_and_system_file_are_rejected() {
+        let hive = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("NTUSER.DAT");
+        if hive.exists() {
+            assert!(check(&hive).is_err());
+        }
+        let ini = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("win.ini");
+        if ini.exists() {
+            assert!(check(&ini).is_err());
+        }
+    }
+
+    #[test]
+    fn remove_file_deletes_readonly_file() {
+        let t = TempDir::new("rofile");
+        let f = t.0.join("ro.txt");
+        fs::write(&f, "x").unwrap();
+        let mut perm = fs::metadata(&f).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&f, perm).unwrap();
+        remove_file(&f).unwrap();
+        assert!(!f.exists());
     }
 
     #[test]
@@ -473,13 +588,13 @@ pub(crate) mod tests {
     fn real_protected_dirs_are_rejected() {
         for k in ["USERPROFILE", "SystemRoot"] {
             let p = PathBuf::from(std::env::var_os(k).unwrap());
-            assert!(check_root(&p).is_err(), "{k}");
+            assert!(check(&p).is_err(), "{k}");
         }
         let sys32 = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-        assert!(check_root(&sys32).is_err());
+        assert!(check(&sys32).is_err());
         let docs = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join("Documents");
         if docs.exists() {
-            assert!(check_root(&docs).is_err());
+            assert!(check(&docs).is_err());
         }
     }
 
@@ -500,7 +615,7 @@ pub(crate) mod tests {
     #[test]
     fn removes_tree_deeper_than_max_path() {
         let t = TempDir::new("long");
-        let root = check_root(&t.0).unwrap();
+        let root = check(&t.0).unwrap().path;
         let mut deep = root.clone();
         for _ in 0..30 {
             deep.push("a_fairly_long_directory_name");

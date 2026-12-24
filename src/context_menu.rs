@@ -1,4 +1,4 @@
-//! エクスプローラーの「フォルダを右クリック」メニュー（現在ユーザー向けレジストリ）と、
+//! エクスプローラーの「ファイルやフォルダを右クリック」メニュー（現在ユーザー向けレジストリ）と、
 //! 1 項目ごとに起動する旧形式の登録(`context-menu-run`)向けに、複数のプロセスを 1 回の削除にまとめる仕組み。
 //!
 //! 各プロセスはキューに自分のパスを置き、ロックを取れた 1 つ（リーダー）がまとめて処理する。
@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-const REG_PATH: &str = r"Software\Classes\Directory\shell\Yeetdir";
+// `.lnk` を対象外にしたり `*` と `Directory` に分けたりすると、`.lnk` でリンク先のパスが渡ってしまう。
+const REG_PATH: &str = r"Software\Classes\AllFilesystemObjects\shell\Yeetdir";
+/// フォルダだけを対象にする旧形式の登録先。
+const OLD_REG_PATH: &str = r"Software\Classes\Directory\shell\Yeetdir";
 const CLSID_PATH: &str = r"Software\Classes\CLSID";
 const MENU_LABEL: &str = "yeetdir で削除…";
 /// これより古いキュー項目は、過去の操作の取り残しとして処理せずに捨てる。
@@ -70,7 +73,8 @@ fn register(root: &winreg::RegKey, exe: &str) -> io::Result<()> {
     key.set_value("MultiSelectModel", &"Player")?;
     let (cmd, _) = key.create_subkey("command")?;
     cmd.set_value("DelegateExecute", &clsid)?;
-    ok_if_missing(cmd.delete_value(""))
+    ok_if_missing(cmd.delete_value(""))?;
+    ok_if_missing(root.delete_subkey_all(OLD_REG_PATH))
 }
 
 #[cfg(windows)]
@@ -83,9 +87,14 @@ fn uninstall_windows() -> io::Result<()> {
 #[cfg(windows)]
 fn unregister(root: &winreg::RegKey) -> io::Result<()> {
     let menu = root.delete_subkey_all(REG_PATH);
+    let old = root.delete_subkey_all(OLD_REG_PATH);
     let clsid = crate::com_server::clsid_string();
     let class = root.delete_subkey_all(format!(r"{CLSID_PATH}\{clsid}"));
-    ok_if_missing(class).and(menu)
+    ok_if_missing(class)?;
+    match (menu, old) {
+        (Err(e), old) if e.kind() == io::ErrorKind::NotFound => old,
+        (menu, old) => menu.and(ok_if_missing(old)),
+    }
 }
 
 fn ok_if_missing(r: io::Result<()>) -> io::Result<()> {
@@ -302,12 +311,15 @@ mod tests {
         let base = format!(r"Software\yeetdir-test-{}", std::process::id());
         let (root, _) = hkcu.create_subkey(&base).unwrap();
         let command = format!(r"{REG_PATH}\command");
-        let (old, _) = root.create_subkey(&command).unwrap();
-        old.set_value("", &"old").unwrap();
+        for path in [REG_PATH, OLD_REG_PATH] {
+            let (old, _) = root.create_subkey(format!(r"{path}\command")).unwrap();
+            old.set_value("", &"old").unwrap();
+        }
 
         register(&root, r"C:\a b\yeetdir.exe").unwrap();
         register(&root, r"C:\a b\yeetdir.exe").unwrap();
 
+        assert!(root.open_subkey(OLD_REG_PATH).is_err());
         let clsid = crate::com_server::clsid_string();
         let cmd = root.open_subkey(&command).unwrap();
         assert_eq!(
@@ -329,6 +341,9 @@ mod tests {
             unregister(&root).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+        root.create_subkey(OLD_REG_PATH).unwrap();
+        unregister(&root).unwrap(); // 旧形式だけの登録も解除できる
+        assert!(root.open_subkey(OLD_REG_PATH).is_err());
         hkcu.delete_subkey_all(&base).unwrap();
     }
 

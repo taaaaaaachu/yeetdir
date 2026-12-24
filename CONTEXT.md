@@ -1,6 +1,6 @@
 # yeetdir
 
-フォルダの中身を並列で削除する Windows 向け CLI。配布物は GitHub Releases の zip のみ。
+ファイルと、フォルダの中身を並列で削除する Windows 向け CLI。配布物は GitHub Releases の zip のみ。
 
 ## Language
 

@@ -1,5 +1,5 @@
 //! エクスプローラーの代わりに COM で `yeetdir context-menu-server` を呼び、
-//! 100 個を超える選択が 1 つのプロセスに全部届くこと・何も消えないこと(入力がないので中止)を確かめる。
+//! 100 個を超える選択が 1 つのプロセスに届くこと・何も消えないこと(入力がないので中止)を確かめる。
 #![cfg(windows)]
 
 use std::fs;
@@ -71,12 +71,19 @@ fn one_process_receives_more_than_100_items() {
     let out = server.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(3), "{stderr}"); // 入力がないので中止
-    for d in &dirs {
+    assert!(
+        stderr.contains(&format!("合計: フォルダ {COUNT} 件")),
+        "{stderr}"
+    );
+    for d in dirs.iter().take(20) {
         let shown = fs::canonicalize(d).unwrap();
         let shown = shown.to_string_lossy().replace(r"\\?\", "");
-        let n = stderr.lines().filter(|l| l.trim() == shown).count();
+        let n = stderr
+            .lines()
+            .filter(|l| l.trim() == format!("[フォルダ] {shown}"))
+            .count();
         assert_eq!(n, 1, "{shown} が確認に出た回数\n{stderr}");
-        assert!(d.join("f.txt").exists());
     }
+    assert!(dirs.iter().all(|d| d.join("f.txt").exists()));
     let _ = fs::remove_dir_all(&base);
 }

@@ -57,7 +57,10 @@ fn concurrent_processes_are_batched_without_loss() {
             .unwrap()
             .to_string_lossy()
             .replace(r"\\?\", "");
-        let n = stderr.lines().filter(|l| l.trim() == shown).count();
+        let n = stderr
+            .lines()
+            .filter(|l| l.trim() == format!("[フォルダ] {shown}"))
+            .count();
         assert_eq!(n, 1, "{shown} が確認に出た回数\n{stderr}");
         assert!(d.join("f.txt").exists());
     }
