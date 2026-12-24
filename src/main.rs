@@ -81,6 +81,9 @@ struct DeleteOptions {
     /// 進捗を出さない
     #[arg(short = 'q', long, conflicts_with = "progress")]
     no_progress: bool,
+    /// 右クリックメニューから渡されたパスか
+    #[arg(skip)]
+    from_menu: bool,
 }
 
 const OK: u8 = 0;
@@ -161,6 +164,7 @@ fn run_menu_delete(paths: Vec<PathBuf>) -> u8 {
         paths,
         remove_root: true,
         pause: true,
+        from_menu: true,
         ..Default::default()
     };
     run_delete(&del, false)
@@ -191,15 +195,27 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     let mut any_fail = false;
     let protected = delete::protected_dirs();
     let mut targets = Vec::new();
+    let mut lookalikes = delete::Lookalikes::default();
     for p in &del.paths {
+        if (from_explorer || del.from_menu) && lookalikes.has(p) {
+            eprintln!(
+                "末尾のドットや空白だけが違う名前の項目があり、どちらを選んだか判別できないため対象外です: {}",
+                delete::display(p)
+            );
+            any_fail = true;
+            continue;
+        }
         match delete::check_target(p, &protected) {
             Ok(t) if !t.is_dir && del.contents_only => {
-                eprintln!("--contents-only はファイルには使えません: {}", p.display());
+                eprintln!(
+                    "--contents-only はファイルには使えません: {}",
+                    delete::display(p)
+                );
                 any_fail = true;
             }
             Ok(t) => targets.push(t),
             Err(msg) => {
-                eprintln!("{msg}: {}", p.display());
+                eprintln!("{msg}: {}", delete::display(p));
                 any_fail = true;
             }
         }
@@ -208,6 +224,7 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
         return FAILED;
     }
 
+    let mut targets = delete::without_nested(targets);
     // 影響の大きいフォルダが、確認の一覧で省略されにくいようにする
     targets.sort_by_key(|t| !t.is_dir);
 
@@ -399,10 +416,22 @@ fn confirm(targets: &[delete::Target], remove_root: bool) -> bool {
         );
         return false;
     }
+    discard_typeahead();
     eprint!("よろしいですか? [y/N]: ");
     let _ = std::io::stderr().flush();
     let mut answer = String::new();
     stdin.lock().read_line(&mut answer).is_ok() && is_yes(&answer)
+}
+
+/// 質問を出す前に打たれたキーを、答えとして扱わないように捨てる。
+fn discard_typeahead() {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{
+            FlushConsoleInputBuffer, GetStdHandle, STD_INPUT_HANDLE,
+        };
+        FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE));
+    }
 }
 
 fn is_yes(answer: &str) -> bool {
@@ -485,6 +514,44 @@ mod tests {
     }
 
     #[test]
+    fn delete_flow_succeeds_for_nested_and_duplicate_targets() {
+        let t = TempDir::new("flow-nested");
+        let a = t.0.join("a");
+        std::fs::create_dir_all(a.join("b")).unwrap();
+        std::fs::write(a.join("b/f"), "x").unwrap();
+        let opts = DeleteOptions {
+            paths: vec![a.join("b"), a.clone(), a.join("b/f"), a.clone()],
+            remove_root: true,
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts, false), OK);
+        assert!(!a.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_flow_from_menu_refuses_lookalike() {
+        let t = TempDir::new("flow-lookalike");
+        std::fs::write(t.0.join("foo"), "x").unwrap();
+        std::fs::write(t.0.join("foo."), "x").unwrap();
+        let opts = |from_menu| DeleteOptions {
+            paths: vec![delete::display(&t.0.join("foo")).into()],
+            yes: true,
+            no_progress: true,
+            from_menu,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts(true), false), FAILED);
+        assert_eq!(delete_flow(&opts(false), true), FAILED);
+        assert!(t.0.join("foo").exists());
+        assert_eq!(delete_flow(&opts(false), false), OK);
+        assert!(!t.0.join("foo").exists());
+        assert!(t.0.join("foo.").exists());
+    }
+
+    #[test]
     fn delete_flow_refuses_file_with_contents_only() {
         let t = TempDir::new("flow-contents-only");
         let f = t.0.join("f.txt");
@@ -529,6 +596,7 @@ mod tests {
         let target = |path: String, is_dir| delete::Target {
             path: path.into(),
             is_dir,
+            id: None,
         };
         let mut targets = vec![target("d".into(), true), target("a.LNK".into(), false)];
         let s = summary(&targets, true);
