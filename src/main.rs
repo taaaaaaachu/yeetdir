@@ -21,9 +21,12 @@ enum MenuCmd {
     UninstallContextMenu,
     /// GitHub Releases の最新版に自分自身を置き換える
     SelfUpdate,
-    /// 旧形式の右クリックメニューから、選択した項目ごとに呼ばれる
+    /// v0.4.0 以前に登録した右クリックメニューから呼ばれる。再登録を案内するだけで、何も削除しない
     #[command(hide = true)]
-    ContextMenuRun { path: PathBuf },
+    ContextMenuRun {
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        _paths: Vec<PathBuf>,
+    },
     /// 右クリックメニューの COM サーバーとして、Windows から起動される
     #[cfg(windows)]
     #[command(hide = true)]
@@ -133,15 +136,15 @@ fn main() -> std::process::ExitCode {
                 FAILED
             }
         },
-        Some(MenuCmd::ContextMenuRun { path }) => match context_menu::collect_batch(&path) {
-            Ok(Some(paths)) => run_menu_delete(paths),
-            Ok(None) => return std::process::ExitCode::SUCCESS, // 別のプロセスがまとめて処理する
-            Err(e) => {
-                eprintln!("右クリックからの起動に失敗しました: {e}");
-                pause();
-                FAILED
+        Some(MenuCmd::ContextMenuRun { .. }) => {
+            eprintln!("右クリックメニューの登録が古いため、何も削除しませんでした。");
+            eprintln!("次のコマンドで登録し直してください: yeetdir install-context-menu");
+            // 選んだ数だけ起動されるので、Enter を待たずに閉じる
+            if std::io::stderr().is_terminal() {
+                std::thread::sleep(Duration::from_secs(10));
             }
-        },
+            FAILED
+        }
         #[cfg(windows)]
         Some(MenuCmd::ContextMenuServer { .. }) => match com_server::receive_selection() {
             Ok(paths) => run_menu_delete(paths),
