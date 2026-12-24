@@ -53,6 +53,8 @@ yeetdir C:\path\to\dir
 yeetdir --yes C:\path\to\dir
 ```
 
+`yeetdir.exe` にフォルダをドラッグしたときは、確認のあとフォルダごと削除します。`--yes` を付けたショートカットなどから起動したときは、`--remove-root` も付けない限り中身だけを削除します。
+
 ファイルも指定できます。`--remove-root` がなくても、確認のあとファイル自体を削除します。
 
 ```powershell

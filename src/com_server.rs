@@ -23,6 +23,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLSID: GUID = GUID::from_u128(0x6f0c2b0e_93d4_4c57_a1f8_2d7be5490c3a);
+/// テストが、登録済みの別の exe につながらないようにするための ID と、待ち時間の差し替え。
+#[cfg(debug_assertions)]
+fn settings() -> (GUID, u32) {
+    let var = |k: &str| std::env::var(k).ok();
+    (
+        var("YEETDIR_TEST_CLSID")
+            .and_then(|s| u128::from_str_radix(&s, 16).ok())
+            .map_or(CLSID, GUID::from_u128),
+        var("YEETDIR_TEST_TIMEOUT_MS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(IDLE_TIMEOUT_MS),
+    )
+}
+
+#[cfg(not(debug_assertions))]
+fn settings() -> (GUID, u32) {
+    (CLSID, IDLE_TIMEOUT_MS)
+}
+
 /// 起動されたのに実行の指示が来ないとき、あきらめて終了するまでの時間。
 const IDLE_TIMEOUT_MS: u32 = 30_000;
 
@@ -142,12 +161,13 @@ pub fn receive_selection() -> io::Result<Vec<PathBuf>> {
 
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     let _com = Com;
+    let (clsid, timeout) = settings();
     let factory: IClassFactory = Factory.into();
     unsafe {
         // SINGLEUSE なので、次の操作には別のプロセスが起動される
         let cookie =
-            CoRegisterClassObject(&CLSID, &factory, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE)?;
-        let timer = SetTimer(None, 0, IDLE_TIMEOUT_MS, None);
+            CoRegisterClassObject(&clsid, &factory, CLSCTX_LOCAL_SERVER, REGCLS_SINGLEUSE)?;
+        let timer = SetTimer(None, 0, timeout, None);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_TIMER && msg.hwnd.is_invalid() && msg.wParam.0 == timer {

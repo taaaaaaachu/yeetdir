@@ -16,10 +16,10 @@ use windows::Win32::UI::Shell::{
     IExecuteCommand, IObjectWithSelection, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
 };
 
-const CLSID: GUID = GUID::from_u128(0x6f0c2b0e_93d4_4c57_a1f8_2d7be5490c3a);
 const COUNT: usize = 150;
 
 #[test]
+#[cfg_attr(not(debug_assertions), ignore = "ID の差し替えはデバッグビルドだけ")]
 fn one_process_receives_more_than_100_items() {
     let base = std::env::temp_dir().join(format!("yeetdir-com-{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
@@ -29,8 +29,11 @@ fn one_process_receives_more_than_100_items() {
         fs::write(d.join("f.txt"), "x").unwrap();
     }
 
+    // 登録済みの exe につながらないよう、毎回別の ID を使う
+    let id = 0x6f0c2b0e_93d4_4c58_a1f8_000000000000_u128 | u128::from(std::process::id());
     let server = Command::new(env!("CARGO_BIN_EXE_yeetdir"))
         .args(["context-menu-server", "-Embedding"])
+        .env("YEETDIR_TEST_CLSID", format!("{id:x}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -41,7 +44,7 @@ fn one_process_receives_more_than_100_items() {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let command: IExecuteCommand = loop {
-            match CoCreateInstance(&CLSID, None, CLSCTX_LOCAL_SERVER) {
+            match CoCreateInstance(&GUID::from_u128(id), None, CLSCTX_LOCAL_SERVER) {
                 Ok(c) => break c,
                 Err(e) if Instant::now() > deadline => panic!("サーバーにつながらない: {e}"),
                 Err(_) => sleep(Duration::from_millis(50)),
