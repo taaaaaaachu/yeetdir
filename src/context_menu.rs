@@ -1,5 +1,5 @@
 //! エクスプローラーの「フォルダを右クリック」メニュー（現在ユーザー向けレジストリ）と、
-//! 複数選択時に起動された複数のプロセスを 1 回の削除にまとめる仕組み。
+//! 1 項目ごとに起動する旧形式の登録(`context-menu-run`)向けに、複数のプロセスを 1 回の削除にまとめる仕組み。
 //!
 //! 各プロセスはキューに自分のパスを置き、ロックを取れた 1 つ（リーダー）がまとめて処理する。
 //! ロックは「ファイルを共有なしで開いていること」なので、リーダーが異常終了しても OS が解放する。
@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 const REG_PATH: &str = r"Software\Classes\Directory\shell\Yeetdir";
+const CLSID_PATH: &str = r"Software\Classes\CLSID";
 const MENU_LABEL: &str = "yeetdir で削除…";
 /// これより古いキュー項目は、過去の操作の取り残しとして処理せずに捨てる。
 const MAX_AGE: Duration = Duration::from_secs(60);
@@ -45,42 +46,58 @@ pub fn uninstall() -> io::Result<()> {
 
 #[cfg(windows)]
 fn install_windows() -> io::Result<()> {
-    use winreg::enums::*;
-    use winreg::RegKey;
-
     let exe = std::env::current_exe()?;
-    let exe_str = exe.to_string_lossy();
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    register(&hkcu, &exe.to_string_lossy())?;
 
-    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu.create_subkey(REG_PATH)?;
-    key.set_value("", &MENU_LABEL)?;
-    key.set_value("Icon", &exe_str.as_ref())?;
-    key.set_value("MultiSelectModel", &"Player")?;
-
-    let (cmd, _) = key.create_subkey("command")?;
-    cmd.set_value("", &command_line(&exe_str))?;
-
-    // 以前の版が作った PowerShell の仲介スクリプトは不要になった
+    // 以前のバージョンが作った PowerShell の仲介スクリプトは不要になった
     let _ = fs::remove_file(data_dir().join("context-menu-run.ps1"));
     Ok(())
 }
 
+/// メニューより先に COM サーバーを登録し、途中で失敗しても動かないメニューを残さない。
+#[cfg(windows)]
+fn register(root: &winreg::RegKey, exe: &str) -> io::Result<()> {
+    let clsid = crate::com_server::clsid_string();
+    let (class, _) = root.create_subkey(format!(r"{CLSID_PATH}\{clsid}"))?;
+    class.set_value("", &"yeetdir")?;
+    let (server, _) = class.create_subkey("LocalServer32")?;
+    server.set_value("", &server_command_line(exe))?;
+
+    let (key, _) = root.create_subkey(REG_PATH)?;
+    key.set_value("", &MENU_LABEL)?;
+    key.set_value("Icon", &exe)?;
+    key.set_value("MultiSelectModel", &"Player")?;
+    let (cmd, _) = key.create_subkey("command")?;
+    cmd.set_value("DelegateExecute", &clsid)?;
+    ok_if_missing(cmd.delete_value(""))
+}
+
 #[cfg(windows)]
 fn uninstall_windows() -> io::Result<()> {
-    use winreg::enums::*;
-    use winreg::RegKey;
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    unregister(&hkcu).and(remove_own_files(&data_dir()))
+}
 
-    let registry = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(REG_PATH);
-    registry.and(remove_own_files(&data_dir()))
+/// メニューの登録がなければ `NotFound` を返す。
+#[cfg(windows)]
+fn unregister(root: &winreg::RegKey) -> io::Result<()> {
+    let menu = root.delete_subkey_all(REG_PATH);
+    let clsid = crate::com_server::clsid_string();
+    let class = root.delete_subkey_all(format!(r"{CLSID_PATH}\{clsid}"));
+    ok_if_missing(class).and(menu)
+}
+
+fn ok_if_missing(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 /// yeetdir が作ったファイルだけを消し、空になったフォルダを片付ける。
 /// 同じフォルダに置かれた exe などには触らない。
 fn remove_own_files(data: &Path) -> io::Result<()> {
-    let ok_if_missing = |r: io::Result<()>| match r {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        r => r,
-    };
     let queue = data.join("context-menu-queue");
     if let Ok(rd) = fs::read_dir(&queue) {
         for e in rd.filter_map(|e| e.ok()) {
@@ -99,9 +116,9 @@ fn remove_own_files(data: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// レジストリに書くコマンド。exe のパスに `"` は入らず、`%1` は Explorer が展開する。
-fn command_line(exe: &str) -> String {
-    format!("\"{exe}\" context-menu-run \"%1\"")
+/// COM サーバーの起動コマンド。Windows が末尾に `-Embedding` を足す。
+fn server_command_line(exe: &str) -> String {
+    format!("\"{exe}\" context-menu-server")
 }
 
 fn data_dir() -> PathBuf {
@@ -271,11 +288,48 @@ mod tests {
     use crate::delete::tests::TempDir;
 
     #[test]
-    fn command_line_quotes_exe_and_arg() {
+    fn server_command_line_quotes_exe() {
         assert_eq!(
-            command_line(r"C:\My Tools\yeetdir.exe"),
-            r#""C:\My Tools\yeetdir.exe" context-menu-run "%1""#
+            server_command_line(r"C:\My Tools\yeetdir.exe"),
+            r#""C:\My Tools\yeetdir.exe" context-menu-server"#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn register_replaces_old_command_and_unregister_removes_all() {
+        let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        let base = format!(r"Software\yeetdir-test-{}", std::process::id());
+        let (root, _) = hkcu.create_subkey(&base).unwrap();
+        let command = format!(r"{REG_PATH}\command");
+        let (old, _) = root.create_subkey(&command).unwrap();
+        old.set_value("", &"old").unwrap();
+
+        register(&root, r"C:\a b\yeetdir.exe").unwrap();
+        register(&root, r"C:\a b\yeetdir.exe").unwrap();
+
+        let clsid = crate::com_server::clsid_string();
+        let cmd = root.open_subkey(&command).unwrap();
+        assert_eq!(
+            cmd.get_value::<String, _>("DelegateExecute").unwrap(),
+            clsid
+        );
+        assert!(cmd.get_value::<String, _>("").is_err());
+        let server = format!(r"{CLSID_PATH}\{clsid}\LocalServer32");
+        let server = root.open_subkey(server).unwrap();
+        assert_eq!(
+            server.get_value::<String, _>("").unwrap(),
+            server_command_line(r"C:\a b\yeetdir.exe")
+        );
+
+        unregister(&root).unwrap();
+        assert!(root.open_subkey(REG_PATH).is_err());
+        assert!(root.open_subkey(format!(r"{CLSID_PATH}\{clsid}")).is_err());
+        assert_eq!(
+            unregister(&root).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        hkcu.delete_subkey_all(&base).unwrap();
     }
 
     #[test]

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+#[cfg(windows)]
+mod com_server;
 mod context_menu;
 mod delete;
 mod launch;
@@ -18,9 +20,17 @@ enum MenuCmd {
     UninstallContextMenu,
     /// GitHub Releases の最新版に自分自身を置き換える
     SelfUpdate,
-    /// 右クリックメニューから呼ばれる（複数選択をまとめて 1 回で処理する）
+    /// 旧形式の右クリックメニューから、選択した項目ごとに呼ばれる
     #[command(hide = true)]
     ContextMenuRun { path: PathBuf },
+    /// 右クリックメニューの COM サーバーとして、Windows から起動される
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ContextMenuServer {
+        /// Windows が付ける `-Embedding`
+        #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
+        com_args: Vec<String>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -118,16 +128,19 @@ fn main() -> std::process::ExitCode {
             }
         },
         Some(MenuCmd::ContextMenuRun { path }) => match context_menu::collect_batch(&path) {
-            Ok(Some(paths)) => run_delete(
-                &DeleteOptions {
-                    paths,
-                    remove_root: true,
-                    pause: true,
-                    ..Default::default()
-                },
-                false,
-            ),
+            Ok(Some(paths)) => run_menu_delete(paths),
             Ok(None) => return std::process::ExitCode::SUCCESS, // 別のプロセスがまとめて処理する
+            Err(e) => {
+                eprintln!("右クリックからの起動に失敗しました: {e}");
+                pause();
+                FAILED
+            }
+        },
+        #[cfg(windows)]
+        Some(MenuCmd::ContextMenuServer { .. }) => match com_server::receive_selection() {
+            Ok(paths) => run_menu_delete(paths),
+            // 指示が来ないまま終わるときは、ウィンドウを残さない
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => FAILED,
             Err(e) => {
                 eprintln!("右クリックからの起動に失敗しました: {e}");
                 pause();
@@ -137,6 +150,17 @@ fn main() -> std::process::ExitCode {
         None => run_delete(&cli.del, from_explorer),
     };
     std::process::ExitCode::from(code)
+}
+
+/// 右クリックで選ばれたフォルダを、フォルダごと削除する。
+fn run_menu_delete(paths: Vec<PathBuf>) -> u8 {
+    let del = DeleteOptions {
+        paths,
+        remove_root: true,
+        pause: true,
+        ..Default::default()
+    };
+    run_delete(&del, false)
 }
 
 fn run_delete(del: &DeleteOptions, from_explorer: bool) -> u8 {
@@ -406,6 +430,17 @@ mod tests {
         assert!(cli.del.yes && cli.del.remove_root && cli.del.pause);
         let cli = Cli::try_parse_from(["yeetdir", "context-menu-run", "C:\\x"]).unwrap();
         assert!(matches!(cli.command, Some(MenuCmd::ContextMenuRun { .. })));
+        #[cfg(windows)]
+        for args in [
+            &["context-menu-server"][..],
+            &["context-menu-server", "-Embedding"],
+        ] {
+            let cli = Cli::try_parse_from(["yeetdir"].iter().chain(args)).unwrap();
+            assert!(matches!(
+                cli.command,
+                Some(MenuCmd::ContextMenuServer { .. })
+            ));
+        }
         let cli = Cli::try_parse_from(["yeetdir", "self-update"]).unwrap();
         assert!(matches!(cli.command, Some(MenuCmd::SelfUpdate)));
         assert!(Cli::try_parse_from(["yeetdir", "-r", "--contents-only", "C:\\x"]).is_err());
