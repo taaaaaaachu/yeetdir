@@ -163,3 +163,42 @@ pub fn receive_selection() -> io::Result<Vec<PathBuf>> {
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::delete::tests::TempDir;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromIDLists, SHParseDisplayName};
+
+    #[test]
+    fn paths_keeps_every_item_of_mixed_selection() {
+        let t = TempDir::new("com-paths");
+        // シェルの API は `\\?\` 形式を受け付けない
+        let base = PathBuf::from(crate::delete::display(&t.0));
+        let mut want: Vec<_> = (0..150).map(|i| base.join(format!("{i}.txt"))).collect();
+        want.push(base.join("s.lnk"));
+        for f in &want {
+            std::fs::write(f, "x").unwrap();
+        }
+        want.push(base.join("d"));
+        std::fs::create_dir(want.last().unwrap()).unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let ids: Vec<_> = want
+                .iter()
+                .map(|p| {
+                    let wide: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+                    let mut id = std::ptr::null_mut();
+                    SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut id, 0, None).unwrap();
+                    id.cast_const()
+                })
+                .collect();
+            let items = SHCreateShellItemArrayFromIDLists(&ids).unwrap();
+            assert_eq!(paths(&items).unwrap(), want);
+            for id in ids {
+                CoTaskMemFree(Some(id.cast()));
+            }
+        }
+    }
+}

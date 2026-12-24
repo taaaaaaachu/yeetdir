@@ -1,7 +1,8 @@
 use clap::{Args, Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use rayon::prelude::*;
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ mod update;
 
 #[derive(Subcommand, Debug, Clone)]
 enum MenuCmd {
-    /// フォルダ右クリックに「yeetdir で削除…」を追加
+    /// ファイルとフォルダの右クリックに「yeetdir で削除…」を追加
     InstallContextMenu,
     /// 右クリックの登録を削除
     UninstallContextMenu,
@@ -37,13 +38,13 @@ enum MenuCmd {
 #[command(
     name = "yeetdir",
     version,
-    about = "フォルダの中身を並列で削除します（ゴミ箱には入りません）",
+    about = "ファイルと、フォルダの中身を並列で削除します（ゴミ箱には入りません）",
     args_conflicts_with_subcommands = true,
     after_help = "削除の前に対象を表示して確認します。確認なしで消すには --yes を付けてください。\n\
 ジャンクション/シンボリックリンクはたどらず、リンク自体だけを消します。\n\
 ドライブのルートやユーザーフォルダなどの保護対象と、その祖先は削除できません。\n\
 \n\
-Windows: エクスプローラーで yeetdir.exe にフォルダをドラッグすると、フォルダごと削除できます。\n\
+Windows: エクスプローラーで yeetdir.exe にファイルやフォルダをドラッグすると、フォルダごと削除できます。\n\
 コンテキストメニューへの登録: yeetdir install-context-menu で登録、uninstall-context-menu で解除。
 最新版への更新: yeetdir self-update"
 )]
@@ -56,13 +57,13 @@ struct Cli {
 
 #[derive(Args, Debug, Default)]
 struct DeleteOptions {
-    /// 削除対象のディレクトリ（複数可）
+    /// 削除対象のファイルやフォルダ（複数可）
     #[arg(value_name = "PATH")]
     paths: Vec<PathBuf>,
     /// 中身が空になったあと、指定したディレクトリ自体も消す
     #[arg(short = 'r', long, conflicts_with = "contents_only")]
     remove_root: bool,
-    /// エクスプローラー経由の起動でも、中身だけ消してルートフォルダは残す
+    /// エクスプローラー経由の起動でも、中身だけ消してルートフォルダは残す（ファイルには使えない）
     #[arg(long, conflicts_with = "remove_root")]
     contents_only: bool,
     /// 削除前の確認を省略する
@@ -92,20 +93,22 @@ fn main() -> std::process::ExitCode {
     let from_explorer = launch::launched_from_explorer();
 
     let code = match cli.command {
-        Some(MenuCmd::InstallContextMenu) => match context_menu::install() {
-            Ok(()) => {
-                eprintln!("登録しました。エクスプローラーでフォルダを右クリックしてください。");
-                eprintln!(
-                    "（Windows 11 では [その他のオプションを確認] の中に出ることがあります）"
-                );
-                eprintln!("実行ファイルを移動した際は、もう一度 install-context-menu を実行してください。");
-                OK
+        Some(MenuCmd::InstallContextMenu) => {
+            match context_menu::install() {
+                Ok(()) => {
+                    eprintln!("登録しました。エクスプローラーでファイルやフォルダを右クリックしてください。");
+                    eprintln!(
+                        "（Windows 11 では [その他のオプションを確認] の中に出ることがあります）"
+                    );
+                    eprintln!("実行ファイルを移動した際は、もう一度 install-context-menu を実行してください。");
+                    OK
+                }
+                Err(e) => {
+                    eprintln!("登録に失敗しました: {e}");
+                    FAILED
+                }
             }
-            Err(e) => {
-                eprintln!("登録に失敗しました: {e}");
-                FAILED
-            }
-        },
+        }
         Some(MenuCmd::UninstallContextMenu) => match context_menu::uninstall() {
             Ok(()) => {
                 eprintln!("右クリックの登録を消しました。");
@@ -152,7 +155,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::from(code)
 }
 
-/// 右クリックで選ばれたフォルダを、フォルダごと削除する。
+/// 右クリックで選ばれたものを、フォルダはフォルダごと削除する。
 fn run_menu_delete(paths: Vec<PathBuf>) -> u8 {
     let del = DeleteOptions {
         paths,
@@ -178,7 +181,7 @@ fn pause() {
 
 fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     if del.paths.is_empty() {
-        eprintln!("削除するフォルダの PATH を 1 つ以上指定するか、サブコマンドを使ってください。");
+        eprintln!("削除するファイルやフォルダの PATH を 1 つ以上指定するか、サブコマンドを使ってください。");
         eprintln!("例: yeetdir install-context-menu");
         return USAGE;
     }
@@ -186,10 +189,15 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     let remove_root = del.remove_root || (from_explorer && !del.contents_only);
 
     let mut any_fail = false;
+    let protected = delete::protected_dirs();
     let mut targets = Vec::new();
     for p in &del.paths {
-        match delete::check_root(p) {
-            Ok(c) => targets.push(c),
+        match delete::check_target(p, &protected) {
+            Ok(t) if !t.is_dir && del.contents_only => {
+                eprintln!("--contents-only はファイルには使えません: {}", p.display());
+                any_fail = true;
+            }
+            Ok(t) => targets.push(t),
             Err(msg) => {
                 eprintln!("{msg}: {}", p.display());
                 any_fail = true;
@@ -199,6 +207,9 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     if targets.is_empty() {
         return FAILED;
     }
+
+    // 影響の大きいフォルダが、確認の一覧で省略されにくいようにする
+    targets.sort_by_key(|t| !t.is_dir);
 
     if !del.yes && !confirm(&targets, remove_root) {
         eprintln!("中止しました。");
@@ -225,15 +236,8 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
 
     let use_progress = !del.no_progress && (del.progress || std::io::stderr().is_terminal());
 
-    for root in &targets {
-        let shown = delete::display(root);
-        // 確認を待つ間にリンクへ差し替えられていないか、消す直前にもう一度見る
-        if delete::check_root(root).as_ref() != Ok(root) {
-            eprintln!("確認のあとでフォルダが変わったため、削除しませんでした: {shown}");
-            any_fail = true;
-            continue;
-        }
-        let pb = use_progress.then(|| {
+    let new_progress = |message: String| {
+        use_progress.then(|| {
             // 全体の件数は、削除と並行して数えながら増えていく
             let pb = ProgressBar::new(0);
             pb.set_style(
@@ -249,10 +253,52 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
                     console::Term::stderr(),
                 )));
             }
-            pb.set_message(shown.clone());
+            pb.set_message(message);
             pb.enable_steady_tick(Duration::from_millis(80));
             delete::Progress::new(pb)
+        })
+    };
+    // 確認を待つ間に差し替えられていないか、消す直前にもう一度見る
+    let unchanged =
+        |t: &delete::Target| delete::check_target(&t.path, &protected).as_ref() == Ok(t);
+
+    let (dirs, files): (Vec<_>, Vec<_>) = targets.into_iter().partition(|t| t.is_dir);
+
+    if !files.is_empty() {
+        let shown = format!("ファイル {} 件", files.len());
+        let pb = new_progress(shown.clone()).map(|p| p.bar);
+        if let Some(pb) = &pb {
+            pb.set_length(files.len() as u64);
+        }
+        let errors: Vec<_> = pool.install(|| {
+            files
+                .par_iter()
+                .filter_map(|t| {
+                    let result = if unchanged(t) {
+                        delete::remove_file(&t.path)
+                    } else {
+                        Err(std::io::Error::other("確認のあとでファイルが変わりました"))
+                    };
+                    if let (Ok(()), Some(pb)) = (&result, &pb) {
+                        pb.inc(1);
+                    }
+                    result.err().map(|e| (t.path.clone(), e))
+                })
+                .collect()
         });
+        report(&shown, pb, &errors);
+        any_fail |= !errors.is_empty();
+    }
+
+    for target in &dirs {
+        let root = &target.path;
+        let shown = delete::display(root);
+        if !unchanged(target) {
+            eprintln!("確認のあとでフォルダが変わったため、削除しませんでした: {shown}");
+            any_fail = true;
+            continue;
+        }
+        let pb = new_progress(shown.clone());
 
         let errors = delete::Errors::default();
         let stop = AtomicBool::new(false);
@@ -272,17 +318,7 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
             }
         }
 
-        if let Some(pb) = pb.map(|p| p.bar) {
-            if ok {
-                pb.set_length(pb.position()); // 見積もりを確定値にする
-                pb.finish_with_message(format!("{shown} — 削除しました"));
-            } else {
-                pb.abandon_with_message(format!("{shown} — {} 件失敗", errors.len()));
-            }
-        }
-        for (p, e) in &errors {
-            eprintln!("削除できませんでした — {}\n    {e}", delete::display(p));
-        }
+        report(&shown, pb.map(|p| p.bar), &errors);
         any_fail |= !ok;
     }
 
@@ -296,17 +332,66 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     }
 }
 
-/// 対象を表示して y/N を聞く。入力できない環境では安全側に倒して中止する。
-fn confirm(targets: &[PathBuf], remove_root: bool) -> bool {
+/// 進捗バーを閉じ、失敗した項目を表示する。
+fn report(shown: &str, pb: Option<ProgressBar>, errors: &[(PathBuf, std::io::Error)]) {
+    if let Some(pb) = pb {
+        if errors.is_empty() {
+            pb.set_length(pb.position()); // 見積もりを確定値にする
+            pb.finish_with_message(format!("{shown} — 削除しました"));
+        } else {
+            pb.abandon_with_message(format!("{shown} — {} 件失敗", errors.len()));
+        }
+    }
+    for (p, e) in errors {
+        eprintln!("削除できませんでした — {}\n    {e}", delete::display(p));
+    }
+}
+
+/// 確認の一覧に出す最大の件数。
+const MAX_LISTED: usize = 20;
+
+/// 確認に出す文面。多いときは一覧を省略し、流れて見えなくならないよう合計を最後に出す。
+fn summary(targets: &[delete::Target], remove_root: bool) -> String {
+    let mut lines = vec!["次の項目を削除します。ゴミ箱には入りません。".to_string()];
+    for t in targets.iter().take(MAX_LISTED) {
+        let path = delete::display(&t.path);
+        lines.push(if t.is_dir {
+            format!("  [フォルダ] {path}")
+        } else if is_shortcut(&t.path) {
+            format!("  [ショートカット] {path} (リンク先は残ります)")
+        } else {
+            format!("  [ファイル] {path}")
+        });
+    }
+    if targets.len() > MAX_LISTED {
+        lines.push(format!("  …ほか {} 件", targets.len() - MAX_LISTED));
+    }
+    let dirs = targets.iter().filter(|t| t.is_dir).count();
+    let files = targets.len() - dirs;
     let what = if remove_root {
         "フォルダごと"
     } else {
         "中身だけ"
     };
-    eprintln!("次のフォルダを{what}削除します。ゴミ箱には入りません。");
-    for t in targets {
-        eprintln!("  {}", delete::display(t));
+    let mut total = Vec::new();
+    if dirs > 0 {
+        total.push(format!("フォルダ {dirs} 件({what})"));
     }
+    if files > 0 {
+        total.push(format!("ファイル {files} 件"));
+    }
+    lines.push(format!("合計: {}", total.join("、")));
+    lines.join("\n")
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+}
+
+/// 対象を表示して y/N を聞く。入力できない環境では安全側に倒して中止する。
+fn confirm(targets: &[delete::Target], remove_root: bool) -> bool {
+    eprintln!("{}", summary(targets, remove_root));
     let stdin = std::io::stdin();
     if !stdin.is_terminal() {
         eprintln!(
@@ -369,6 +454,94 @@ mod tests {
         };
         assert_eq!(delete_flow(&opts, false), FAILED);
         assert_eq!(delete_flow(&DeleteOptions::default(), false), USAGE);
+    }
+
+    #[test]
+    fn delete_flow_removes_files_and_dirs_together() {
+        let t = TempDir::new("flow-files");
+        let dir = t.0.join("d");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("in"), "x").unwrap();
+        let mut paths = vec![dir.clone()];
+        for i in 0..50 {
+            paths.push(t.0.join(format!("{i}.txt")));
+            std::fs::write(&paths[i + 1], "x").unwrap();
+        }
+        std::fs::write(t.0.join("keep.txt"), "x").unwrap();
+        let opts = DeleteOptions {
+            paths,
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts, false), OK);
+        let mut left: Vec<_> = std::fs::read_dir(&t.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["d", "keep.txt"]); // -r なしではフォルダ自体は残る
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn delete_flow_refuses_file_with_contents_only() {
+        let t = TempDir::new("flow-contents-only");
+        let f = t.0.join("f.txt");
+        std::fs::write(&f, "x").unwrap();
+        let opts = DeleteOptions {
+            paths: vec![f.clone()],
+            contents_only: true,
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts, true), FAILED);
+        assert!(f.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_flow_reports_failure_when_file_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = TempDir::new("flow-busy-file");
+        let (busy, free) = (t.0.join("busy"), t.0.join("free"));
+        std::fs::write(&busy, "x").unwrap();
+        std::fs::write(&free, "x").unwrap();
+        let _hold = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1 | 2) // READ | WRITE(DELETE なし)
+            .open(&busy)
+            .unwrap();
+        let opts = DeleteOptions {
+            paths: vec![busy.clone(), free.clone()],
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts, false), FAILED);
+        assert!(busy.exists());
+        assert!(!free.exists());
+    }
+
+    #[test]
+    fn summary_shows_kinds_and_truncates_long_list() {
+        let target = |path: String, is_dir| delete::Target {
+            path: path.into(),
+            is_dir,
+        };
+        let mut targets = vec![target("d".into(), true), target("a.LNK".into(), false)];
+        let s = summary(&targets, true);
+        assert!(s.contains("[フォルダ] d"));
+        assert!(s.contains("[ショートカット] a.LNK (リンク先は残ります)"));
+        assert!(!s.contains("ほか"));
+        assert!(s.ends_with("合計: フォルダ 1 件(フォルダごと)、ファイル 1 件"));
+
+        targets.extend((0..MAX_LISTED).map(|i| target(format!("{i}.txt"), false)));
+        let s = summary(&targets, false);
+        assert!(s.contains("…ほか 2 件"));
+        assert_eq!(s.lines().count(), MAX_LISTED + 3);
+        assert!(s.ends_with("合計: フォルダ 1 件(中身だけ)、ファイル 21 件"));
     }
 
     #[cfg(windows)]
