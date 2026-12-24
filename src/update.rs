@@ -1,4 +1,4 @@
-//! `yeetdir self-update`: GitHub Releases の最新版で自分自身の exe を置き換える。
+//! `yeetdir self-update`: GitHub Releases の最新バージョンで自分自身の exe を置き換える。
 
 use self_update::backends::github::Update;
 use self_update::cargo_crate_version;
@@ -11,7 +11,7 @@ fn updater() -> Result<Update, self_update::errors::Error> {
         .repo_owner("taaaaaaachu")
         .repo_name("yeetdir")
         .bin_name("yeetdir")
-        // zip の中は yeetdir-v<版>-<target>/yeetdir.exe
+        // zip の中は yeetdir-v<バージョン>-<target>/yeetdir.exe
         .bin_path_in_archive("yeetdir-v{{ version }}-{{ target }}/yeetdir.exe")
         .current_version(cargo_crate_version!())
         .verifying_keys([VERIFYING_KEY])
@@ -20,14 +20,14 @@ fn updater() -> Result<Update, self_update::errors::Error> {
         .build()
 }
 
-/// 最新版に置き換え、結果を表示する。
+/// 最新バージョンに置き換え、結果を表示する。
 pub fn run() -> Result<(), self_update::errors::Error> {
     let current = cargo_crate_version!();
     let status = updater()?.update()?;
     if status.is_updated() {
         eprintln!("{current} → {} に更新しました。", status.version());
     } else {
-        eprintln!("最新版です ({current})。");
+        eprintln!("最新バージョンです ({current})。");
     }
     Ok(())
 }

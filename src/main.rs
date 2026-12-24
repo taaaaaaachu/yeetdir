@@ -19,7 +19,7 @@ enum MenuCmd {
     InstallContextMenu,
     /// 右クリックの登録を削除
     UninstallContextMenu,
-    /// GitHub Releases の最新版に自分自身を置き換える
+    /// GitHub Releases の最新バージョンに自分自身を置き換える
     SelfUpdate,
     /// v0.4.0 以前に登録した右クリックメニューから呼ばれる。再登録を案内するだけで、何も削除しない
     #[command(hide = true)]
@@ -49,7 +49,7 @@ enum MenuCmd {
 \n\
 Windows: エクスプローラーで yeetdir.exe にファイルやフォルダをドラッグすると、フォルダごと削除できます。\n\
 コンテキストメニューへの登録: yeetdir install-context-menu で登録、uninstall-context-menu で解除。
-最新版への更新: yeetdir self-update"
+最新バージョンへの更新: yeetdir self-update"
 )]
 struct Cli {
     #[command(subcommand)]

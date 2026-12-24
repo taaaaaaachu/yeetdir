@@ -18,11 +18,11 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal && rustup default stable
 
-      - name: タグと Cargo.toml の版が一致するか確認
+      - name: タグと Cargo.toml のバージョンが一致するか確認
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "タグ $env:GITHUB_REF_NAME と Cargo.toml の版 $version が一致しません" }
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "タグ $env:GITHUB_REF_NAME と Cargo.toml のバージョン $version が一致しません" }
 
       - run: cargo build --release --locked
 
