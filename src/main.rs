@@ -196,6 +196,7 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
     let protected = delete::protected_dirs();
     let mut targets = Vec::new();
     let mut lookalikes = delete::Lookalikes::default();
+    let mut cache = delete::SubtreeCache::new();
     for p in &del.paths {
         if (from_explorer || del.from_menu) && lookalikes.has(p) {
             eprintln!(
@@ -205,7 +206,7 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
             any_fail = true;
             continue;
         }
-        match delete::check_target(p, &protected) {
+        match delete::check_target_cached(p, &protected, &mut cache) {
             Ok(t) if !t.is_dir && del.contents_only => {
                 eprintln!(
                     "--contents-only はファイルには使えません: {}",
