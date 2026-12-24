@@ -142,6 +142,18 @@ fn file_id(path: &Path) -> io::Result<Option<FileId>> {
 /// 削除対象として指定されたパスを検査する。
 /// リンク・保護対象のフォルダ(とその祖先)・システムが使うファイルは拒否する。
 pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String> {
+    check_target_cached(path, protected, &mut SubtreeCache::new())
+}
+
+/// 親フォルダが `subtree` の中にあるかどうか。同じフォルダの項目を大量に調べるときに使い回す。
+pub type SubtreeCache = HashMap<PathBuf, bool>;
+
+/// `check_target` と同じ。`cache` は確認前の検査だけで使い、消す直前の検査には使わないこと。
+pub fn check_target_cached(
+    path: &Path,
+    protected: &Protected,
+    cache: &mut SubtreeCache,
+) -> Result<Target, String> {
     if has_ambiguous_name(path) {
         return Err(
             r"名前の末尾がドットか空白だと別の項目を指すことがあるため、対象外です(\\?\ で始まる絶対パスなら指定できます)"
@@ -166,7 +178,7 @@ pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String
         ));
     }
     let id = file_id(&canon).map_err(|e| format!("パスを確認できませんでした({e})"))?;
-    if is_protected_id(&canon, id, protected) {
+    if is_protected_id(&canon, id, protected, cache) {
         return Err("保護対象のフォルダと同じ場所を指すため削除できません".into());
     }
     if meta.is_file()
@@ -183,13 +195,27 @@ pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String
 }
 
 /// `\\localhost\C$` のような別の経路で保護対象を指していないか、実体の番号で調べる。
-fn is_protected_id(canon: &Path, id: Option<FileId>, protected: &Protected) -> bool {
-    id.is_some_and(|id| protected.self_or_ancestor_ids.contains(&id))
-        || canon
-            .ancestors()
-            .skip(1)
-            .filter_map(|p| file_id(p).ok().flatten())
-            .any(|id| protected.subtree_ids.contains(&id))
+fn is_protected_id(
+    canon: &Path,
+    id: Option<FileId>,
+    protected: &Protected,
+    cache: &mut SubtreeCache,
+) -> bool {
+    if id.is_some_and(|id| protected.self_or_ancestor_ids.contains(&id)) {
+        return true;
+    }
+    let Some(parent) = canon.parent() else {
+        return false;
+    };
+    if let Some(&hit) = cache.get(parent) {
+        return hit;
+    }
+    let hit = parent
+        .ancestors()
+        .filter_map(|p| file_id(p).ok().flatten())
+        .any(|id| protected.subtree_ids.contains(&id));
+    cache.insert(parent.to_path_buf(), hit);
+    hit
 }
 
 /// Windows が末尾のドットや空白を落として、別の名前として扱いうるパスか。
@@ -762,6 +788,32 @@ pub(crate) mod tests {
         assert!(check(&hive).is_err());
         let t = TempDir::new("share");
         assert!(check(&unc(&display(&t.0))).is_ok());
+    }
+
+    #[test]
+    fn subtree_is_detected_by_id_with_and_without_cache() {
+        let t = TempDir::new("subtree-id");
+        let (sys, other) = (t.0.join("sys"), t.0.join("other"));
+        for d in [&sys, &other] {
+            fs::create_dir_all(d.join("sub")).unwrap();
+            for f in ["a", "b"] {
+                fs::write(d.join("sub").join(f), "x").unwrap();
+            }
+        }
+        // 文字列では一致しないよう、番号だけを登録する
+        let mut protected = Protected::new(vec![], vec![], None);
+        protected
+            .subtree_ids
+            .insert(file_id(&sys).unwrap().unwrap());
+        let mut cache = SubtreeCache::new();
+        for f in ["a", "b"] {
+            let (inside, outside) = (sys.join("sub").join(f), other.join("sub").join(f));
+            assert!(check_target(&inside, &protected).is_err());
+            assert!(check_target(&outside, &protected).is_ok());
+            assert!(check_target_cached(&inside, &protected, &mut cache).is_err());
+            assert!(check_target_cached(&outside, &protected, &mut cache).is_ok());
+        }
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
