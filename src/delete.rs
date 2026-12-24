@@ -485,48 +485,81 @@ fn remove_link_or_file(path: &Path, ft: FileType) -> io::Result<()> {
         use std::os::windows::fs::FileTypeExt;
         // フォルダへのシンボリックリンクとジャンクションは remove_dir でリンクだけ消える
         if ft.is_symlink_dir() {
-            return fs::remove_dir(path);
+            return clear_readonly_on_denied(path, || fs::remove_dir(path));
         }
     }
-    if ft.is_symlink() {
-        return fs::remove_file(path);
-    }
-    // リンクではない普通のファイルだけ、属性を外してよい(リンクだとリンク先の属性を変えてしまう)
+    let _ = ft;
     clear_readonly_on_denied(path, || fs::remove_file(path))
 }
 
 /// アクセス拒否のとき、読み取り専用属性が付いていれば外して 1 回だけやり直す。
-/// (新しい std は読み取り専用でも消せるが、古い std 向けの保険)
 fn clear_readonly_on_denied(path: &Path, f: impl Fn() -> io::Result<()>) -> io::Result<()> {
     match f() {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return Err(e);
-            };
-            let mut perm = meta.permissions();
-            if meta.file_type().is_symlink() || !perm.readonly() {
+            let readonly = fs::symlink_metadata(path).is_ok_and(|m| m.permissions().readonly());
+            if !readonly {
                 return Err(e);
             }
-            #[allow(clippy::permissions_set_readonly_false)]
-            // Windows の読み取り専用属性を外すだけ
-            perm.set_readonly(false);
-            fs::set_permissions(path, perm)?;
+            clear_readonly(path)?;
             f()
         }
         r => r,
     }
 }
 
+/// 読み取り専用属性を外す。リンクならリンク自体の属性だけを変え、リンク先には触らない。
+#[cfg(windows)]
+fn clear_readonly(path: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, SetFileInformationByHandle, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let attributes = file.metadata()?.file_attributes() & !FILE_ATTRIBUTE_READONLY;
+    // 0 の項目は「変更しない」の意味になる
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    info.FileAttributes = if attributes == 0 {
+        FILE_ATTRIBUTE_NORMAL
+    } else {
+        attributes
+    };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw const info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// 共有違反と「空でない」(削除保留の残り)は少し待って 3 回まで、アクセス拒否は 1 回だけやり直す。
-/// 既に無いものは成功扱い。
+/// 既に無いものは成功扱い。ただし `NotFound` には、共有の切断や親フォルダの移動でパスが見えなくなった場合も
+/// 含まれるので、項目そのものが無いときだけに限る。
 // ponytail: 握っているプロセス名は出さない。必要になったら Restart Manager API で調べる。
 fn retry(mut f: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
     const ERROR_SHARING_VIOLATION: i32 = 32;
     let mut wait = 50;
     let mut denied_retried = false;
     loop {
         match f() {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND) => return Ok(()),
             Err(e)
                 if wait <= 200
                     && (e.kind() == io::ErrorKind::DirectoryNotEmpty
@@ -980,9 +1013,61 @@ pub(crate) mod tests {
         assert_eq!(display(Path::new(r"C:\a")), r"C:\a");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn vanished_parent_is_reported_as_failure() {
+        // パスなし、ネットワークパスなし、共有名なし
+        for code in [3, 53, 67] {
+            assert!(
+                retry(|| Err(io::Error::from_raw_os_error(code))).is_err(),
+                "{code}"
+            );
+        }
+        let t = TempDir::new("vanished");
+        let d = t.0.join("d");
+        fs::create_dir(&d).unwrap();
+        assert!(remove_file(&d.join("gone")).is_ok()); // その項目だけが無い
+        fs::rename(&d, t.0.join("moved")).unwrap();
+        assert!(remove_file(&d.join("f")).is_err());
+        assert!(remove_dir(&d.join("sub")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn readonly_junction_is_removed_and_target_keeps_attribute() {
+        let t = TempDir::new("rojunc");
+        let (tree, target) = (t.0.join("tree"), t.0.join("target"));
+        fs::create_dir(&tree).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        let run_cmd = |program: &str, args: &[&str], paths: &[&Path]| {
+            let st = std::process::Command::new(program)
+                .args(args)
+                .args(paths.iter().map(|p| display(p)))
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        let link = tree.join("link");
+        run_cmd("cmd", &["/c", "mklink", "/J"], &[&link, &target]);
+        run_cmd("attrib", &["+r"], &[&target]);
+        run_cmd("attrib", &["+r", "/l"], &[&link]);
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .permissions()
+            .readonly());
+
+        let (ok, errs) = run(&tree);
+        assert!(ok, "{errs:?}");
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 0);
+        assert!(target.join("keep").exists());
+        assert!(fs::metadata(&target).unwrap().permissions().readonly());
+    }
+
     #[test]
     fn retry_treats_not_found_as_success_and_retries_transient() {
-        assert!(retry(|| Err(io::ErrorKind::NotFound.into())).is_ok());
+        assert!(retry(|| Err(io::Error::from_raw_os_error(2))).is_ok());
         let mut n = 0;
         let r = retry(|| {
             n += 1;

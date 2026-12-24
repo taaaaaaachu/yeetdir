@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 
 /// エクスプローラー経由で起動されたら `true`。それ以外（cmd / PowerShell / IDE 端末など）は `false`。
-/// 削除範囲を変える判定なので、呼び出し側は必ず削除前に確認を挟むこと。
+/// 削除範囲を変える判定なので、確認を省くときは使わないこと。
 pub fn launched_from_explorer() -> bool {
     #[cfg(windows)]
     {

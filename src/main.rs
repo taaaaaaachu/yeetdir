@@ -193,7 +193,8 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
         return USAGE;
     }
 
-    let remove_root = del.remove_root || (from_explorer && !del.contents_only);
+    // 確認を省くときは、起動元の判定だけで削除範囲を広げない
+    let remove_root = del.remove_root || (from_explorer && !del.yes && !del.contents_only);
 
     let mut any_fail = false;
     let protected = delete::protected_dirs();
@@ -242,12 +243,7 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
         .or_else(|| std::thread::available_parallelism().ok().map(|n| n.get()))
         .unwrap_or(4)
         .max(1);
-    // 再帰で深く潜るので、スタックは大きめにとる(予約だけで実メモリは使わない)
-    let pool = match rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .stack_size(16 << 20)
-        .build()
-    {
+    let pool = match new_pool(threads) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("スレッドプールを起動できませんでした: {e}");
@@ -351,6 +347,14 @@ fn delete_flow(del: &DeleteOptions, from_explorer: bool) -> u8 {
         }
         OK
     }
+}
+
+/// 再帰で深く潜るので、パス長の上限(約 16,000 階層)まで足りるスタックをとる(予約だけで実メモリは使わない)。
+fn new_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .stack_size(256 << 20)
+        .build()
 }
 
 /// 進捗バーを閉じ、失敗した項目を表示する。
@@ -553,6 +557,47 @@ mod tests {
         assert_eq!(delete_flow(&opts(false), false), OK);
         assert!(!t.0.join("foo").exists());
         assert!(t.0.join("foo.").exists());
+    }
+
+    #[test]
+    fn delete_flow_from_explorer_with_yes_keeps_root() {
+        let t = TempDir::new("flow-explorer-yes");
+        let a = t.0.join("a");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("f"), "x").unwrap();
+        let opts = |remove_root| DeleteOptions {
+            paths: vec![a.clone()],
+            remove_root,
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts(false), true), OK);
+        assert_eq!(std::fs::read_dir(&a).unwrap().count(), 0);
+        assert_eq!(delete_flow(&opts(true), true), OK);
+        assert!(!a.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "深い木の作成と削除に 1 分ほどかかる"]
+    fn delete_flow_removes_very_deep_tree() {
+        let t = TempDir::new("flow-deep");
+        let root = t.0.join("r");
+        let mut p = root.clone();
+        for _ in 0..5000 {
+            std::fs::create_dir(&p).unwrap();
+            p.push("d");
+        }
+        let opts = DeleteOptions {
+            paths: vec![root.clone()],
+            remove_root: true,
+            yes: true,
+            no_progress: true,
+            ..Default::default()
+        };
+        assert_eq!(delete_flow(&opts, false), OK);
+        assert!(!root.exists());
     }
 
     #[test]
