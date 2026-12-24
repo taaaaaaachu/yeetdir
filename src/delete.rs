@@ -2,6 +2,7 @@
 
 use indicatif::ProgressBar;
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -68,24 +69,85 @@ pub fn count_tree(root: &Path, progress: &Progress, stop: &AtomicBool) {
     }
 }
 
+/// ボリュームとファイルの番号。別の経路(共有など)で開いても、同じ実体なら一致する。
+type FileId = (u64, u64);
+
 /// 検査を通った削除対象。`path` は正規化した絶対パス(`\\?\` 形式)。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Target {
     pub path: PathBuf,
     pub is_dir: bool,
+    /// 確認のあとで同名の別物に替わったことを見抜くためのもの。
+    pub id: Option<FileId>,
 }
 
 /// 削除させない場所。
 pub struct Protected {
     exact: Vec<PathBuf>,
     subtree: Vec<PathBuf>,
+    /// `exact` と `subtree`、およびそれらの祖先。
+    self_or_ancestor_ids: HashSet<FileId>,
+    subtree_ids: HashSet<FileId>,
     /// 各ユーザーのプロファイルが並ぶフォルダ(`C:\Users`)。
-    users: Option<PathBuf>,
+    users_id: Option<FileId>,
+}
+
+impl Protected {
+    fn new(exact: Vec<PathBuf>, subtree: Vec<PathBuf>, users: Option<&Path>) -> Self {
+        let id = |p: &Path| file_id(p).ok().flatten();
+        Protected {
+            self_or_ancestor_ids: exact
+                .iter()
+                .chain(&subtree)
+                .flat_map(|p| p.ancestors())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .filter_map(id)
+                .collect(),
+            subtree_ids: subtree.iter().filter_map(|p| id(p)).collect(),
+            users_id: users.and_then(id),
+            exact,
+            subtree,
+        }
+    }
+}
+
+/// 実体の番号を返す。番号を持たないファイルシステムでは `None`。リンクはたどらない。
+#[cfg(windows)]
+fn file_id(path: &Path) -> io::Result<Option<FileId>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let file = fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    Ok((index != 0).then_some((u64::from(info.dwVolumeSerialNumber), index)))
+}
+
+#[cfg(not(windows))]
+fn file_id(path: &Path) -> io::Result<Option<FileId>> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).map(|m| Some((m.dev(), m.ino())))
 }
 
 /// 削除対象として指定されたパスを検査する。
 /// リンク・保護対象のフォルダ(とその祖先)・システムが使うファイルは拒否する。
 pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String> {
+    if has_ambiguous_name(path) {
+        return Err(
+            r"名前の末尾がドットか空白だと別の項目を指すことがあるため、対象外です(\\?\ で始まる絶対パスなら指定できます)"
+                .into(),
+        );
+    }
     let meta = fs::symlink_metadata(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => "そのパスはありません".to_string(),
         _ => format!("パスを確認できませんでした({e})"),
@@ -103,16 +165,101 @@ pub fn check_target(path: &Path, protected: &Protected) -> Result<Target, String
             display(&p)
         ));
     }
+    let id = file_id(&canon).map_err(|e| format!("パスを確認できませんでした({e})"))?;
+    if is_protected_id(&canon, id, protected) {
+        return Err("保護対象のフォルダと同じ場所を指すため削除できません".into());
+    }
     if meta.is_file()
         && is_hidden_or_system(&meta)
-        && in_root_or_profile(&canon, protected.users.as_deref())
+        && in_root_or_profile(&canon, protected.users_id)
     {
         return Err("システムやユーザー設定のファイルなので削除できません".into());
     }
     Ok(Target {
         path: canon,
         is_dir: meta.is_dir(),
+        id,
     })
+}
+
+/// `\\localhost\C$` のような別の経路で保護対象を指していないか、実体の番号で調べる。
+fn is_protected_id(canon: &Path, id: Option<FileId>, protected: &Protected) -> bool {
+    id.is_some_and(|id| protected.self_or_ancestor_ids.contains(&id))
+        || canon
+            .ancestors()
+            .skip(1)
+            .filter_map(|p| file_id(p).ok().flatten())
+            .any(|id| protected.subtree_ids.contains(&id))
+}
+
+/// Windows が末尾のドットや空白を落として、別の名前として扱いうるパスか。
+fn has_ambiguous_name(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let verbatim = matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(
+            p.kind(),
+            Prefix::Verbatim(_) | Prefix::VerbatimUNC(..) | Prefix::VerbatimDisk(_)
+        )
+    );
+    cfg!(windows)
+        && !verbatim
+        && components
+            .any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().ends_with(['.', ' '])))
+}
+
+/// エクスプローラーは `foo.` を選んでも `foo` というパスを渡す。
+/// 渡されたパスの各階層に、末尾のドットや空白だけが違う項目が並んでいないかを調べる。
+#[derive(Default)]
+pub struct Lookalikes {
+    /// フォルダごとの、末尾にドットか空白が付いた項目の名前(末尾を除いた小文字)。
+    seen: HashMap<PathBuf, HashSet<String>>,
+}
+
+impl Lookalikes {
+    pub fn has(&mut self, path: &Path) -> bool {
+        let Ok(path) = std::path::absolute(path) else {
+            return true;
+        };
+        path.ancestors().any(|p| {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else {
+                return false;
+            };
+            self.seen
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| ambiguous_names(dir))
+                .contains(&name.to_string_lossy().to_lowercase())
+        })
+    }
+}
+
+fn ambiguous_names(dir: &Path) -> HashSet<String> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return HashSet::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let trimmed = name.trim_end_matches(['.', ' ']);
+            (trimmed.len() < name.len()).then(|| trimmed.to_string())
+        })
+        .collect()
+}
+
+/// 重複と、ほかの対象フォルダの中にあるものを除く。
+pub fn without_nested(targets: Vec<Target>) -> Vec<Target> {
+    let dirs: HashSet<PathBuf> = targets
+        .iter()
+        .filter(|t| t.is_dir)
+        .map(|t| t.path.clone())
+        .collect();
+    let mut seen = HashSet::new();
+    targets
+        .into_iter()
+        .filter(|t| !t.path.ancestors().skip(1).any(|p| dirs.contains(p)))
+        .filter(|t| seen.insert(t.path.clone()))
+        .collect()
 }
 
 fn is_hidden_or_system(meta: &fs::Metadata) -> bool {
@@ -131,11 +278,11 @@ fn is_hidden_or_system(meta: &fs::Metadata) -> bool {
 }
 
 /// ドライブ/共有のルートか、だれかのプロファイルの直下にあるか。
-fn in_root_or_profile(file: &Path, users: Option<&Path>) -> bool {
-    let Some(dir) = file.parent() else {
-        return true;
-    };
-    dir.parent().is_none() || (users.is_some() && dir.parent() == users)
+fn in_root_or_profile(file: &Path, users_id: Option<FileId>) -> bool {
+    match file.parent().and_then(Path::parent) {
+        None => true,
+        Some(p) => users_id.is_some() && file_id(p).ok().flatten() == users_id,
+    }
 }
 
 /// 次のどれかに当たれば、当たった保護対象を返す。
@@ -202,25 +349,38 @@ pub fn protected_dirs() -> Protected {
             .filter_map(|p| fs::canonicalize(p).ok())
             .collect()
     };
-    Protected {
-        exact: canon(exact),
-        subtree: canon(subtree),
-        users: env("USERPROFILE")
-            .and_then(|p| fs::canonicalize(p).ok())
-            .and_then(|p| p.parent().map(Path::to_path_buf)),
-    }
+    let users = env("USERPROFILE")
+        .and_then(|p| fs::canonicalize(p).ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    Protected::new(canon(exact), canon(subtree), users.as_deref())
 }
 
-/// 表示用に `\\?\` / `\\?\UNC\` を外す。
+/// 表示用に `\\?\` / `\\?\UNC\` を外し、表示を偽装できる文字を `\u{...}` にする。
 pub fn display(p: &Path) -> String {
     let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+    let s = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_string()
     } else {
-        s.into_owned()
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if is_deceptive(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
     }
+    out
+}
+
+/// 制御文字、書字方向を変える文字、幅のない文字か。
+fn is_deceptive(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
 }
 
 /// `dir` の中身を並列で消す(`dir` 自体は残す)。全部消せたら `true`。
@@ -513,13 +673,122 @@ pub(crate) mod tests {
 
     #[test]
     fn in_root_or_profile_matches_direct_children_only() {
-        let hit = |p: &str| in_root_or_profile(Path::new(p), Some(Path::new(r"C:\Users")));
-        assert!(hit(r"C:\pagefile.sys"));
-        assert!(hit(r"C:\Users\me\NTUSER.DAT"));
-        assert!(hit(r"C:\Users\other\NTUSER.DAT"));
-        assert!(!hit(r"C:\Users\me\work\a.txt"));
-        assert!(!hit(r"C:\work\a.txt"));
-        assert!(!in_root_or_profile(Path::new(r"C:\a\b"), None));
+        let t = TempDir::new("profile");
+        let deep = t.0.join("me").join("work");
+        fs::create_dir_all(&deep).unwrap();
+        let users = file_id(&t.0).unwrap();
+        assert!(users.is_some());
+        assert!(in_root_or_profile(Path::new(r"C:\pagefile.sys"), users));
+        assert!(in_root_or_profile(&t.0.join("me").join("a"), users));
+        assert!(!in_root_or_profile(&deep.join("a"), users));
+        assert!(!in_root_or_profile(&t.0.join("me").join("a"), None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ambiguous_names_are_rejected_unless_verbatim() {
+        for p in [r"C:\a\foo.", r"C:\a\foo ", r"C:\p.\in", r"a \b", r"..."] {
+            assert!(has_ambiguous_name(Path::new(p)), "{p}");
+        }
+        for p in [
+            r"C:\a\foo",
+            r".\foo",
+            r"..\foo",
+            ".",
+            r"\\?\C:\a\foo.",
+            r"C:\a.b\c d",
+        ] {
+            assert!(!has_ambiguous_name(Path::new(p)), "{p}");
+        }
+        let t = TempDir::new("ambiguous");
+        for n in ["foo", "foo."] {
+            fs::write(t.0.join(n), "x").unwrap();
+        }
+        let dotted = PathBuf::from(display(&t.0)).join("foo.");
+        assert!(check(&dotted).is_err());
+        let target = check(&t.0.join("foo.")).unwrap();
+        remove_file(&target.path).unwrap();
+        assert!(t.0.join("foo").exists());
+        assert!(!t.0.join("foo.").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lookalikes_are_found_at_any_level() {
+        let t = TempDir::new("lookalike");
+        for d in ["p", "p.", "q"] {
+            fs::create_dir(t.0.join(d)).unwrap();
+            fs::write(t.0.join(d).join("in"), "x").unwrap();
+        }
+        for f in ["Foo", "foo. ", "bar"] {
+            fs::write(t.0.join(f), "x").unwrap();
+        }
+        let base = PathBuf::from(display(&t.0));
+        let mut l = Lookalikes::default();
+        assert!(l.has(&base.join("Foo")));
+        assert!(l.has(&base.join("p").join("in")));
+        assert!(!l.has(&base.join("bar")));
+        assert!(!l.has(&base.join("q").join("in")));
+    }
+
+    #[test]
+    fn replaced_item_with_same_name_is_not_equal() {
+        let t = TempDir::new("swap");
+        let (d, other) = (t.0.join("d"), t.0.join("other"));
+        fs::create_dir(&d).unwrap();
+        fs::create_dir(&other).unwrap();
+        let before = check(&d).unwrap();
+        assert_eq!(check(&d).unwrap(), before);
+        fs::rename(&d, t.0.join("old")).unwrap();
+        fs::rename(&other, &d).unwrap();
+        assert_ne!(check(&d).unwrap(), before);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protected_dirs_are_rejected_via_admin_share() {
+        let unc = |p: &str| PathBuf::from(format!(r"\\localhost\{}", p.replacen(':', "$", 1)));
+        let home = std::env::var("USERPROFILE").unwrap();
+        let root = std::env::var("SystemRoot").unwrap();
+        if fs::metadata(unc(&root)).is_err() {
+            eprintln!("管理共有を開けないため省略");
+            return;
+        }
+        let users = Path::new(&home).parent().unwrap().to_str().unwrap();
+        for p in [&home, &root, users, &format!(r"{root}\System32")] {
+            assert!(check(&unc(p)).is_err(), "{p}");
+        }
+        let hive = unc(&format!(r"{home}\NTUSER.DAT"));
+        assert!(check(&hive).is_err());
+        let t = TempDir::new("share");
+        assert!(check(&unc(&display(&t.0))).is_ok());
+    }
+
+    #[test]
+    fn without_nested_drops_duplicates_and_descendants() {
+        let target = |p: &str, is_dir| Target {
+            path: p.into(),
+            is_dir,
+            id: None,
+        };
+        let a = target("/r/a", true);
+        let kept = without_nested(vec![
+            target("/r/a/b", true),
+            a.clone(),
+            target("/r/a/b/f", false),
+            a.clone(),
+            target("/r/ab", false),
+        ]);
+        assert_eq!(kept, [a, target("/r/ab", false)]);
+    }
+
+    #[test]
+    fn display_escapes_deceptive_characters() {
+        assert_eq!(
+            display(Path::new("a\u{202e}txt.exe\u{9b}2J\u{200b}")),
+            r"a\u{202e}txt.exe\u{9b}2J\u{200b}"
+        );
+        assert_eq!(display(Path::new("対象 é.txt")), "対象 é.txt");
     }
 
     #[cfg(windows)]
@@ -530,7 +799,7 @@ pub(crate) mod tests {
         fs::create_dir(f.parent().unwrap()).unwrap();
         fs::write(&f, "x").unwrap();
         let mut protected = protected_dirs();
-        protected.users = Some(fs::canonicalize(&t.0).unwrap());
+        protected.users_id = file_id(&t.0).unwrap();
         assert!(check_target(&f, &protected).is_ok());
         let st = std::process::Command::new("attrib")
             .arg("+h")

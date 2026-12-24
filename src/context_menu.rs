@@ -235,7 +235,10 @@ fn drain(dir: &Path, now: SystemTime) -> io::Result<(Vec<PathBuf>, usize)> {
             Ok(_) if age(modified) > MAX_AGE => stale += 1,
             Ok(bytes) => fresh.push(bytes_to_path(&bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => eprintln!("キューの項目を読めませんでした({}): {e}", p.display()),
+            Err(e) => eprintln!(
+                "キューの項目を読めませんでした({}): {e}",
+                crate::delete::display(&p)
+            ),
         }
     }
     Ok((fresh, stale))

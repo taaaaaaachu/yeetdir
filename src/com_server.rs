@@ -134,6 +134,8 @@ pub fn receive_selection() -> io::Result<Vec<PathBuf>> {
     struct Com;
     impl Drop for Com {
         fn drop(&mut self) {
+            // COM を閉じたあとで解放するとクラッシュする
+            drop(SELECTION.take());
             unsafe { CoUninitialize() }
         }
     }
