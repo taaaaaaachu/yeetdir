@@ -23,7 +23,7 @@
 
 [Releases](https://github.com/taaaaaaachu/yeetdir/releases) から `yeetdir-<版>-x86_64-pc-windows-msvc.zip` をダウンロードし、中の `yeetdir.exe` を好きな場所に置いてください。
 
-v0.3.0 以降は、次のコマンドで最新版に更新できます。ダウンロードした zip の署名を確かめてから、実行ファイルを置き換えます。右クリックメニューの登録はそのまま使えます。
+v0.3.0 以降は、次のコマンドで最新版に更新できます。ダウンロードした zip の署名を確かめてから、実行ファイルを置き換えます。v0.4.0 以前から更新した場合は、`yeetdir install-context-menu` で右クリックメニューを登録し直してください。
 
 ```powershell
 yeetdir self-update
@@ -96,7 +96,7 @@ yeetdir --contents-only C:\path\to\dir
 
 選んだファイルやフォルダは、COM(`DelegateExecute`)を通じて 1 つの `yeetdir.exe` にまとめて渡されます。確認は 1 回で、選べる数に上限はありません。
 
-v0.4.0 以前に登録したメニューは、選んだフォルダごとに `yeetdir.exe` を起動する古い方式のまま動きます(フォルダのみ、100 個まで)。この方式では、フォルダへのショートカットを右クリックすると、リンク先のフォルダが削除対象になります。新しい方式に切り替えるには、もう一度 `yeetdir install-context-menu` を実行してください。
+v0.4.0 以前に登録したメニューは使えなくなりました。実行しても何も削除せず、再登録の案内だけを表示します。`self-update` などで更新したあとは、もう一度 `yeetdir install-context-menu` を実行してください。
 
 `yeetdir.exe` へのドラッグ&ドロップでは、パスの合計が長すぎると(約 32,000 文字)、Windows が「ファイル名または拡張子が長すぎます」と表示して起動しません。たくさん選ぶときは右クリックを使ってください。
 
@@ -110,7 +110,7 @@ v0.4.0 以前に登録したメニューは、選んだフォルダごとに `ye
 yeetdir uninstall-context-menu
 ```
 
-右クリックメニューの登録と、`%LOCALAPPDATA%\yeetdir` を削除します。
+右クリックメニューの登録と、以前のバージョンが `%LOCALAPPDATA%\yeetdir` に作ったファイルを削除します。
 
 ## オプション
 
