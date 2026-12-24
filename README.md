@@ -21,9 +21,9 @@
 
 ## 入手
 
-[Releases](https://github.com/taaaaaaachu/yeetdir/releases) から `yeetdir-<版>-x86_64-pc-windows-msvc.zip` をダウンロードし、中の `yeetdir.exe` を好きな場所に置いてください。
+[Releases](https://github.com/taaaaaaachu/yeetdir/releases) から `yeetdir-<バージョン>-x86_64-pc-windows-msvc.zip` をダウンロードし、中の `yeetdir.exe` を好きな場所に置いてください。
 
-v0.3.0 以降は、次のコマンドで最新版に更新できます。ダウンロードした zip の署名を確かめてから、実行ファイルを置き換えます。v0.4.0 以前から更新した場合は、`yeetdir install-context-menu` で右クリックメニューを登録し直してください。
+v0.3.0 以降は、次のコマンドで最新バージョンに更新できます。ダウンロードした zip の署名を確かめてから、実行ファイルを置き換えます。v0.4.0 以前から更新した場合は、`yeetdir install-context-menu` で右クリックメニューを登録し直してください。
 
 ```powershell
 yeetdir self-update
@@ -127,7 +127,7 @@ PATH...          削除対象のファイルやフォルダ
 -p, --progress   標準エラーがターミナル以外でも進捗を出す
 -q, --no-progress
                  進捗を出さない
--V, --version    版を表示する
+-V, --version    バージョンを表示する
 ```
 
 
